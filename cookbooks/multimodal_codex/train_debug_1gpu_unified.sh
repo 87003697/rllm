@@ -106,8 +106,8 @@ echo "[debug] starting verl UNIFIED training on GPU 0 (log: $LOG_ROOT/train.log)
 echo "[debug] hparams: LR=$LR ROLLOUT_N=$ROLLOUT_N PROMPT=$MAX_PROMPT_LEN RESP=$MAX_RESPONSE_LEN BS=$TRAIN_BATCH_SIZE"
 "$VENV_PY" cookbooks/multimodal_codex/train.py \
     rllm/backend=verl \
-    +rllm.gateway.cumulative_token_mode=true \
-    +rllm.gateway.renderer_family=qwen3.5 \
+    ++rllm.gateway.cumulative_token_mode=true \
+    ++rllm.gateway.renderer_family=qwen3.5 \
     algorithm.adv_estimator=grpo \
     algorithm.norm_adv_by_std_in_grpo=true \
     rllm.algorithm.use_rllm=true \

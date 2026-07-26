@@ -156,7 +156,7 @@ echo "[full] hparams: LR=$LR ROLLOUT_N=$ROLLOUT_N PROMPT=$MAX_PROMPT_LEN RESP=$M
     algorithm.adv_estimator=grpo \
     algorithm.norm_adv_by_std_in_grpo=true \
     rllm.algorithm.use_rllm=true \
-    data.train_batch_size=6 \
+    data.train_batch_size=8 \
     data.val_batch_size=8 \
     data.max_prompt_length=${MAX_PROMPT_LEN} \
     data.max_response_length=${MAX_RESPONSE_LEN} \
@@ -164,7 +164,7 @@ echo "[full] hparams: LR=$LR ROLLOUT_N=$ROLLOUT_N PROMPT=$MAX_PROMPT_LEN RESP=$M
     actor_rollout_ref.model.path="$MODEL" \
     actor_rollout_ref.hybrid_engine=True \
     actor_rollout_ref.actor.optim.lr=${LR} \
-    actor_rollout_ref.actor.ppo_mini_batch_size=6 \
+    actor_rollout_ref.actor.ppo_mini_batch_size=8 \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1 \
     actor_rollout_ref.actor.use_dynamic_bsz=False \
     actor_rollout_ref.actor.ppo_max_token_len_per_gpu=8192 \

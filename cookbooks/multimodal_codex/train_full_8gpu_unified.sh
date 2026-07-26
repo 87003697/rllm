@@ -54,6 +54,20 @@ if [[ ! -x /tmp/uv-venv/bin/python ]]; then
     s5cmd cat s3://arcwm-code-us-west-2/ericzyma/tools/rllm-venv-cu128.tar | tar xf - -C /tmp/
 fi
 
+# --------- 1a. install observability plugins (idempotent — uv detects same version) ---------
+_UV_PIP=/tmp/uv-venv/bin/uv
+_VENV_BIN=/tmp/uv-venv/bin/python
+if [[ ! -x "$_UV_PIP" ]]; then _UV_PIP=uv; fi
+if [[ -d "${PROJECT_DIR:-/data/work/rllm}/plugins/rllm_trace_uploader" ]]; then
+    "$_UV_PIP" pip install --python "$_VENV_BIN" -q \
+        "${PROJECT_DIR:-/data/work/rllm}/plugins/rllm_trace_uploader" \
+        "${PROJECT_DIR:-/data/work/rllm}/plugins/rllm_trace_sidecar" \
+        "${PROJECT_DIR:-/data/work/rllm}/plugins/rllm_sandbox_snapshot" 2>&1 | tail -5 || \
+        echo "[full] WARN: observability plugin install failed (proceeding anyway)"
+else
+    echo "[full] SKIP observability plugins (plugins/ dir not present)"
+fi
+
 # --------- 2. Fix torch cu128 (tar name lies, packs cu130) ---------
 _TORCH_VERSION=$(/tmp/uv-venv/bin/python -c "import torch; print(torch.__version__)" 2>/dev/null || echo "missing")
 if [[ "$_TORCH_VERSION" != *"cu128"* ]]; then
@@ -87,6 +101,12 @@ export HF_HUB_DISABLE_XET=1
 export RLLM_HOME=/local-ssd/rllm_home
 export PATH="/tmp/uv-venv/bin:${PATH}"
 export RLLM_API_FORMAT=responses  # Codex CLI speaks Responses API — needed for both external + verl-internal gateway
+
+# --------- 5a. Observability: SQLite trace DB + Weave uploader + sandbox snapshots ---------
+export RLLM_GATEWAY_DB_PATH="$RLLM_HOME/traces.db"
+export WEAVE_PROJECT="${WEAVE_PROJECT:-${WANDB_PROJECT}}"
+export RLLM_SANDBOX_SNAPSHOT_ROOT="$RLLM_HOME/workspace_snapshots"
+mkdir -p "$RLLM_HOME/observability" "$RLLM_SANDBOX_SNAPSHOT_ROOT"
 _VENV_SITE=$(ls -d /tmp/uv-venv/lib/python*/site-packages 2>/dev/null | head -1)
 if [[ -n "$_VENV_SITE" && -d "$_VENV_SITE/nvidia/cu13/lib" ]]; then
     export LD_LIBRARY_PATH="$_VENV_SITE/nvidia/cu13/lib:${LD_LIBRARY_PATH:-}"
@@ -125,34 +145,70 @@ echo "[full] preparing data (TRAIN_SIZE=$MM_CODEX_TRAIN_SIZE)"
 
 # --------- 7. Cleanup + checkpoint S3 sync trap ---------
 CKPT_SYNC_PID=""
+UPLOADER_PID=""
 trap '
     kill ${CKPT_SYNC_PID:-} 2>/dev/null || true
+    kill ${UPLOADER_PID:-} 2>/dev/null || true
     if [[ -d "$LOG_ROOT/exp" ]]; then
         echo "[full] final checkpoint sync to $CKPT_S3/"
         aws s3 sync "$LOG_ROOT/exp/" "$CKPT_S3/exp/" --quiet || true
         aws s3 sync "$LOG_ROOT/" "$CKPT_S3/logs/" --exclude "exp/*" --quiet || true
     fi
+    if [[ -f "$RLLM_GATEWAY_DB_PATH" ]]; then
+        echo "[full] final trace DB sync to $CKPT_S3/traces.db"
+        aws s3 cp "$RLLM_GATEWAY_DB_PATH" "$CKPT_S3/traces.db" --quiet || true
+    fi
+    if [[ -d "$RLLM_SANDBOX_SNAPSHOT_ROOT" ]]; then
+        echo "[full] final workspace snapshots sync"
+        aws s3 sync "$RLLM_SANDBOX_SNAPSHOT_ROOT/" "$CKPT_S3/workspace_snapshots/" --quiet || true
+    fi
 ' EXIT
 
-# --------- 8. Background checkpoint S3 sync (every 60s) ---------
+# --------- 8. Background checkpoint + trace-DB + workspace S3 sync (every 60s) ---------
 (
     while true; do
         sleep 60
         if [[ -d "$LOG_ROOT/exp" ]]; then
             aws s3 sync "$LOG_ROOT/exp/" "$CKPT_S3/exp/" --quiet || true
         fi
+        if [[ -f "$RLLM_GATEWAY_DB_PATH" ]]; then
+            aws s3 cp "$RLLM_GATEWAY_DB_PATH" "$CKPT_S3/traces.db" --quiet || true
+        fi
+        if [[ -d "$RLLM_SANDBOX_SNAPSHOT_ROOT" ]]; then
+            aws s3 sync "$RLLM_SANDBOX_SNAPSHOT_ROOT/" "$CKPT_S3/workspace_snapshots/" --quiet || true
+        fi
     done
 ) &
 CKPT_SYNC_PID=$!
-echo "[full] background checkpoint sync started (pid=$CKPT_SYNC_PID → $CKPT_S3)"
+echo "[full] background sync started (pid=$CKPT_SYNC_PID → $CKPT_S3 [exp/, traces.db, workspace_snapshots/])"
+
+# --------- 8.5. Trace uploader daemon (SQLite → W&B Weave, every 60s) ---------
+if [[ -n "${WANDB_API_KEY:-}" && -n "${WEAVE_PROJECT:-}" ]]; then
+    echo "[full] starting trace uploader daemon → Weave project=$WEAVE_PROJECT"
+    "$VENV_PY" -m rllm_trace_uploader.cli daemon \
+        --db-path "$RLLM_GATEWAY_DB_PATH" \
+        --project "$WEAVE_PROJECT" \
+        --sidecar-root "$RLLM_HOME/observability" \
+        --state-path "$RLLM_HOME/trace_uploader_state.txt" \
+        --interval 60 \
+        > "$LOG_ROOT/uploader.log" 2>&1 &
+    UPLOADER_PID=$!
+    echo "[full] uploader pid=$UPLOADER_PID (log: $LOG_ROOT/uploader.log)"
+else
+    echo "[full] SKIP uploader daemon (WANDB_API_KEY or WEAVE_PROJECT unset)"
+fi
 
 # --------- 9. verl unified training on GPU 0-7 ---------
 echo "[full] starting verl UNIFIED training on GPU 0-7 (log: $LOG_ROOT/train.log)"
 echo "[full] hparams: LR=$LR ROLLOUT_N=$ROLLOUT_N PROMPT=$MAX_PROMPT_LEN RESP=$MAX_RESPONSE_LEN TRAIN_SIZE=$MM_CODEX_TRAIN_SIZE"
-"$VENV_PY" cookbooks/multimodal_codex/train.py \
+# Use launcher wrapper that imports observability plugins (sidecar + snapshot)
+# before delegating to train.py — plugins install their monkey-patches on import.
+"$VENV_PY" cookbooks/multimodal_codex/train_with_observability.py \
     rllm/backend=verl \
     ++rllm.gateway.cumulative_token_mode=true \
     ++rllm.gateway.renderer_family=qwen3.5 \
+    ++rllm.gateway.store=sqlite \
+    ++rllm.gateway.db_path="$RLLM_GATEWAY_DB_PATH" \
     algorithm.adv_estimator=grpo \
     algorithm.norm_adv_by_std_in_grpo=true \
     rllm.algorithm.use_rllm=true \

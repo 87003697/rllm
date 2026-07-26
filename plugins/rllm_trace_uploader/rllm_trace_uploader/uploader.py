@@ -153,16 +153,28 @@ class TraceUploader:
             publish_fn(row.session_id, request, response, attrs)
 
     async def publish_batch(self, rows: list[TraceRow]) -> int:
+        """Publish rows in rowid order; stop at the first failure so state
+        is only advanced through a contiguous prefix of successes.
+
+        The previous version advanced `_last_rowid` past failed rows
+        whenever a later row succeeded, silently dropping any failed
+        trace from Weave forever. Now a transient failure just gets
+        retried on the next poll instead of being lost.
+        """
         if not rows:
             return 0
         count = 0
         for row in rows:
             try:
                 self.publish(row)
-                count += 1
             except Exception:  # noqa: BLE001
-                logger.exception("publish failed for trace_id=%s", row.trace_id)
-                continue
+                logger.exception(
+                    "publish failed for trace_id=%s rowid=%d — will retry next poll",
+                    row.trace_id,
+                    row.rowid,
+                )
+                break  # do NOT advance past a failed row
+            count += 1
             self._last_rowid = max(self._last_rowid, row.rowid)
         self.save_state()
         return count

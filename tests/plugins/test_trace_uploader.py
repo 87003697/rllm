@@ -193,6 +193,48 @@ def test_fetch_new_traces_empty_db_no_schema(tmp_path) -> None:
     assert rows == []
 
 
+def test_publish_batch_no_state_advance_past_failure(tmp_path, monkeypatch) -> None:
+    """Regression: publish_batch must NOT advance _last_rowid past a failed
+    row when later rows succeed — else the failed row is silently lost.
+    """
+    import asyncio
+
+    from rllm_trace_uploader.schema import TraceRow
+    from rllm_trace_uploader.sidecar import SidecarReader
+    from rllm_trace_uploader.uploader import TraceUploader
+
+    up = TraceUploader(
+        db_path=str(tmp_path / "unused.db"),
+        state_path=str(tmp_path / "state.txt"),
+        weave_project="test",
+        sidecar=SidecarReader(str(tmp_path)),
+    )
+
+    published: list[int] = []
+
+    def fake_publish(row: TraceRow) -> None:
+        if row.rowid == 42:
+            raise RuntimeError("transient Weave 5xx")
+        published.append(row.rowid)
+
+    monkeypatch.setattr(up, "publish", fake_publish)
+
+    rows = [
+        TraceRow(trace_id=f"t{i}", session_id="s", created_at=0.0, rowid=r)
+        for i, r in enumerate([41, 42, 43, 44])
+    ]
+    n = asyncio.run(up.publish_batch(rows))
+    assert published == [41], "publish should stop at first failure"
+    assert n == 1
+    assert up._last_rowid == 41, (
+        f"_last_rowid must not advance past failed rowid=42; got {up._last_rowid}"
+    )
+
+    # State file persisted at 41 so next poll retries rowid > 41 (i.e., 42 again)
+    with open(up.state_path) as f:
+        assert int(f.read().strip()) == 41
+
+
 def test_fetch_new_traces_pagination(tmp_path) -> None:
     """U.4: fetch_new_traces respects limit and advances last_rowid."""
     import asyncio

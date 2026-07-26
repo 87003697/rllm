@@ -47,10 +47,10 @@ def _install() -> None:
     _orig_on_batch_start = VerlBackend.on_batch_start
     _orig_on_policy_updated = VerlBackend.on_policy_updated
 
-    async def _patched_on_train_start(self, trainer_state):  # type: ignore[no-untyped-def]
-        await _orig_on_train_start(self, trainer_state)
+    def _try_write_wandb_run_id() -> None:
+        """Best-effort wandb_run_id.txt write. Idempotent — safe to retry."""
         try:
-            import wandb
+            import wandb  # noqa: PLC0415
 
             if wandb.run is not None:
                 _atomic_write(
@@ -58,7 +58,11 @@ def _install() -> None:
                     f"{wandb.run.entity}/{wandb.run.project}/{wandb.run.id}",
                 )
         except Exception:  # noqa: BLE001
-            logger.exception("sidecar: on_train_start write failed (non-fatal)")
+            logger.exception("sidecar: wandb_run_id write failed (non-fatal)")
+
+    async def _patched_on_train_start(self, trainer_state):  # type: ignore[no-untyped-def]
+        await _orig_on_train_start(self, trainer_state)
+        _try_write_wandb_run_id()
 
     async def _patched_on_batch_start(self, trainer_state):  # type: ignore[no-untyped-def]
         await _orig_on_batch_start(self, trainer_state)
@@ -69,6 +73,11 @@ def _install() -> None:
             )
         except Exception:  # noqa: BLE001
             logger.exception("sidecar: on_batch_start write failed (non-fatal)")
+        # Lazy retry: verl may call wandb.init AFTER on_train_start (esp. under
+        # separated/unified engines). Keep trying every batch until the file
+        # exists — cheap when it does (early-exit), correct when it doesn't.
+        if not os.path.exists(os.path.join(_OBS_DIR, "wandb_run_id.txt")):
+            _try_write_wandb_run_id()
 
     async def _patched_on_policy_updated(self, trainer_state):  # type: ignore[no-untyped-def]
         await _orig_on_policy_updated(self, trainer_state)

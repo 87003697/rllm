@@ -85,3 +85,77 @@ def test_monkey_patch_installed(monkeypatch, tmp_path) -> None:
     step_path = tmp_path / "observability" / "current_step.txt"
     assert step_path.exists()
     assert step_path.read_text() == "7"
+
+
+def test_wandb_run_id_lazy_retry(monkeypatch, tmp_path) -> None:
+    """Regression: if wandb.run is None at on_train_start (verl inits wandb
+    later), the patched on_batch_start should retry the wandb_run_id write
+    on each batch until it succeeds.
+    """
+    import sys
+    import types
+
+    class _FakeState:
+        global_step = 0
+
+    async def _fake_on_train_start(self, s): pass
+    async def _fake_on_batch_start(self, s): pass
+    async def _fake_on_policy_updated(self, s): pass
+
+    fake_backend = type("VerlBackend", (), {
+        "on_train_start": _fake_on_train_start,
+        "on_batch_start": _fake_on_batch_start,
+        "on_policy_updated": _fake_on_policy_updated,
+    })
+    fake_module = types.ModuleType("rllm.trainer.verl.verl_backend")
+    fake_module.VerlBackend = fake_backend  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "rllm", types.ModuleType("rllm"))
+    monkeypatch.setitem(sys.modules, "rllm.trainer", types.ModuleType("rllm.trainer"))
+    monkeypatch.setitem(sys.modules, "rllm.trainer.verl", types.ModuleType("rllm.trainer.verl"))
+    monkeypatch.setitem(sys.modules, "rllm.trainer.verl.verl_backend", fake_module)
+    monkeypatch.setenv("RLLM_HOME", str(tmp_path))
+
+    # Fake wandb where run starts as None then becomes populated later.
+    class _FakeRun:
+        entity = "me"; project = "proj"; id = "abc123"
+
+    fake_wandb = types.ModuleType("wandb")
+    fake_wandb.run = None  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+
+    import importlib
+    import rllm_trace_sidecar
+
+    importlib.reload(rllm_trace_sidecar)
+
+    import asyncio
+
+    state = _FakeState()
+    run_path = tmp_path / "observability" / "wandb_run_id.txt"
+
+    # on_train_start with wandb.run=None → file not created
+    asyncio.run(fake_backend.on_train_start(fake_backend(), state))
+    assert not run_path.exists()
+
+    # on_batch_start with wandb.run still None → still not created
+    state.global_step = 1
+    asyncio.run(fake_backend.on_batch_start(fake_backend(), state))
+    assert not run_path.exists(), "sidecar should NOT create file while wandb.run is None"
+
+    # wandb.init() happens (simulated): wandb.run is now non-None
+    fake_wandb.run = _FakeRun()  # type: ignore[attr-defined]
+
+    # Next batch call triggers the lazy retry → file appears
+    state.global_step = 2
+    asyncio.run(fake_backend.on_batch_start(fake_backend(), state))
+    assert run_path.exists()
+    assert run_path.read_text() == "me/proj/abc123"
+
+    # Idempotency: once file exists, further batch calls short-circuit.
+    # Change fake_wandb.run to a different one — should NOT overwrite.
+    class _OtherRun:
+        entity = "x"; project = "y"; id = "zzz"
+    fake_wandb.run = _OtherRun()  # type: ignore[attr-defined]
+    state.global_step = 3
+    asyncio.run(fake_backend.on_batch_start(fake_backend(), state))
+    assert run_path.read_text() == "me/proj/abc123", "must not overwrite existing"

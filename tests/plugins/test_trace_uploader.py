@@ -171,6 +171,28 @@ def _make_fake_sqlite_db(db_path: str, n_rows: int) -> None:
     conn.close()
 
 
+def test_fetch_new_traces_empty_db_no_schema(tmp_path) -> None:
+    """Regression: daemon must tolerate DB file existing but schema not yet created
+    (gateway starts before first trace lands)."""
+    import asyncio
+
+    from rllm_trace_uploader.sidecar import SidecarReader
+    from rllm_trace_uploader.uploader import TraceUploader
+
+    db_path = tmp_path / "empty.db"
+    # Touch the file so it exists but has no schema
+    sqlite3.connect(str(db_path)).close()
+
+    up = TraceUploader(
+        db_path=str(db_path),
+        state_path=str(tmp_path / "state.txt"),
+        weave_project="test",
+        sidecar=SidecarReader(str(tmp_path)),
+    )
+    rows = asyncio.run(up.fetch_new_traces(limit=10))
+    assert rows == []
+
+
 def test_fetch_new_traces_pagination(tmp_path) -> None:
     """U.4: fetch_new_traces respects limit and advances last_rowid."""
     import asyncio

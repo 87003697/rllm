@@ -86,6 +86,14 @@ class TraceUploader:
     async def fetch_new_traces(self, limit: int = 1000) -> list[TraceRow]:
         rows: list[TraceRow] = []
         async with aiosqlite.connect(self.db_path) as conn:
+            # Gateway creates `traces`/`trace_sessions` lazily on first write.
+            # Skip the poll if schema isn't there yet.
+            async with conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='traces'"
+            ) as chk:
+                if await chk.fetchone() is None:
+                    return rows
+
             sql = """
                 SELECT t.rowid, t.trace_id, t.data, t.created_at,
                        COALESCE(ts.session_id, '')
